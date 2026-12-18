@@ -1,0 +1,38 @@
+#!/bin/sh
+# Checks commits before they leave this computer. Any failure blocks the push.
+# Install: cp fork/pre-push .git/hooks/pre-push
+# Commits already on origin or upstream are public, so they are skipped.
+
+block() { printf '\nPUSH BLOCKED: %s\n' "$1" >&2; exit 1; }
+
+winget_links=$(cygpath -u "$LOCALAPPDATA/Microsoft/WinGet/Links" 2>/dev/null)
+PATH="$PATH:$winget_links"
+command -v gitleaks >/dev/null 2>&1 || block "gitleaks is missing. Run: winget install Gitleaks.Gitleaks"
+
+private_email=$(git config --global user.email)
+user=${USERNAME:-$(id -un)}
+
+while read -r _ sha _ _; do
+  case $sha in *[!0]*) ;; *) continue ;; esac # all zeros: deleting a branch
+
+  range="$sha --not --remotes=origin --remotes=upstream"
+  new=$(git rev-list $range) || block "could not list the new commits."
+  [ -n "$new" ] || continue
+
+  bad=$(git log --format='%h %ae %ce' $range | grep -vE '^[^ ]+ ([^ ]+@users\.noreply|noreply@)\.?github\.com ([^ ]+@users\.noreply|noreply@)\.?github\.com$')
+  [ -z "$bad" ] || block "these commits expose a real email address:
+$bad"
+
+  # --remerge-diff includes lines that were added while resolving a merge.
+  gitleaks git --no-banner --redact --verbose --log-opts="--remerge-diff $range" . >&2 ||
+    block "gitleaks found a secret or could not finish. Remove it from the commit, not just in a later one."
+
+  added=$(git log -p --remerge-diff --format= $range | grep '^+')
+  if [ -n "$private_email" ] && printf '%s\n' "$added" | grep -qiF -- "$private_email"; then
+    block "a new line contains your private email address."
+  fi
+  if printf '%s\n' "$added" | grep -qiE "Users[\\\\/]+$user"; then
+    block "a new line contains a path from this computer (Users/$user)."
+  fi
+done
+exit 0
